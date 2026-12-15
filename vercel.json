@@ -1,1 +1,12 @@
-{"$comment":"Dec 15, 2026 overhaul draft. Vercel Cron runs on the PRODUCTION deployment only and sends Authorization: Bearer <CRON_SECRET> automatically when the CRON_SECRET env var exists. Times are UTC: 15:00 UTC = 7:00 AM PST (8:00 AM PDT), 07:00 UTC = 11:00 PM PST (midnight PDT). While testing on the preview branch, use an external scheduler against the preview URL instead — this file does nothing there. Requires a Vercel plan that allows two daily cron invocations (Hobby allows daily crons with limited precision; if the plan rejects two, keep the 15:00 UTC run and rely on the frontend grade-persist effect for the evening).","crons":[{"path":"/api/cron-lock","schedule":"0 15 * * *"},{"path":"/api/cron-lock","schedule":"0 7 * * *"}]}
+{
+  "crons": [
+    {
+      "path": "/api/cron-lock",
+      "schedule": "0 15 * * *"
+    },
+    {
+      "path": "/api/cron-lock",
+      "schedule": "0 7 * * *"
+    }
+  ]
+}
