@@ -16,7 +16,7 @@ function lockPrediction(sport, gameId, pred) {
   try {
     const key = lockKeyFor(sport);
     const locked = JSON.parse(localStorage.getItem(key) || "{}");
-    if (!locked[gameId]) { locked[gameId] = { ...pred, lockedAt: new Date().toISOString(), sport }; localStorage.setItem(key, JSON.stringify(locked)); }
+    if (!locked[gameId]) { locked[gameId] = { ...pred, lockedAt: pred.lockedAt || new Date().toISOString(), sport }; localStorage.setItem(key, JSON.stringify(locked)); }
     return locked;
   } catch { return {}; }
 }
@@ -24,7 +24,7 @@ function replaceLockedPrediction(sport, gameId, pred) {
   try {
     const key = lockKeyFor(sport);
     const locked = JSON.parse(localStorage.getItem(key) || "{}");
-    locked[gameId] = { ...pred, lockedAt: new Date().toISOString(), sport };
+    locked[gameId] = { ...pred, lockedAt: pred.lockedAt || new Date().toISOString(), sport };
     localStorage.setItem(key, JSON.stringify(locked));
     return locked;
   } catch { return {}; }
@@ -118,7 +118,7 @@ function Tracker({ history, sport, trackerAvailable, trackerCheck }) {
           {trackerCheck.problems.map((p, i) => (<div key={i} style={{ marginTop: 4 }}>• {p}</div>))}
         </div>
       )}
-      {!trackerAvailable && <div style={{ marginTop: 8, fontSize: 11, color: "#f59e0b" }}>⚠️ Tracker unavailable (Supabase not configured) — showing this session only. Configure NEXT_PUBLIC_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_ANON_KEY to persist the ledger.</div>}
+      {!trackerAvailable && <div style={{ marginTop: 8, fontSize: 11, color: "#f59e0b" }}>⚠️ Tracker unavailable — the server ledger could not be read. Showing this session only; see the ledger error above and /api/settings?health=1.</div>}
       <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
         {[["yesterday", "Yesterday"], ["7d", "Last 7 Days"], ["season", "Season"]].map(([k, l]) => (
           <button key={k} onClick={() => setWindow(k)} style={{ padding: "6px 10px", borderRadius: 8, border: "1px solid #334155", background: window === k ? "#6366f1" : "#1e293b", color: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>{l}</button>
@@ -139,8 +139,8 @@ function Tracker({ history, sport, trackerAvailable, trackerCheck }) {
           </div>
         ))}
       </div>
-      {n === 0 && <div style={{ textAlign: "center", fontSize: 11, color: "#94a3b8", marginTop: 8 }}>No graded pregame picks in this window yet. Hit Refresh before games start to lock picks.</div>}
-      {ungradedCount > 0 && <div style={{ textAlign: "center", fontSize: 11, color: "#f59e0b", marginTop: 8 }}>{ungradedCount} game{ungradedCount > 1 ? "s" : ""} in this window had no locked pick and {ungradedCount > 1 ? "were" : "was"} not graded — open the site and hit Refresh before tipoff to lock picks.</div>}
+      {n === 0 && <div style={{ textAlign: "center", fontSize: 11, color: "#94a3b8", marginTop: 8 }}>No graded pregame picks in this window yet. Picks lock on the server automatically before tipoff — if this stays empty, check /api/settings?health=1.</div>}
+      {ungradedCount > 0 && <div style={{ textAlign: "center", fontSize: 11, color: "#f59e0b", marginTop: 8 }}>{ungradedCount} game{ungradedCount > 1 ? "s" : ""} in this window had no locked pick and {ungradedCount > 1 ? "were" : "was"} not graded — the server lock missed them (see ledger health).</div>}
       {n > 0 && n < 20 && <div style={{ textAlign: "center", fontSize: 11, color: "#f59e0b", marginTop: 8 }}>Small sample ({n} games) — win % is noisy. Do not over-interpret it.</div>}
       {showLog && (
         <div style={{ marginTop: 10, fontSize: 11 }}>
@@ -325,12 +325,32 @@ function ParlayBuilder({ legs, setLegs }) {
   );
 }
 
+// Lock write-through (Dec 15, 2026 overhaul): every lock created or
+// updated in this browser is also upserted to the server ledger, so
+// the pick exists server-side for every browser — not only in this
+// browser's localStorage, which is why the record kept coming up
+// empty. Failures surface in the ledger banner via onError.
+function postLockToServer(sport, gameId, game, lock, onError) {
+  fetch("/api/settings", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "lock", sport, gameId: String(gameId),
+      gameDate: game?.startTime ? ptDateFromIso(game.startTime) : ptDateStr(0),
+      lock: { ...lock, lockedAt: lock.lockedAt || new Date().toISOString(), sport },
+    }),
+  }).then(async (r) => {
+    try { const d = await r.json(); if (d && d.ok === false && onError) onError(d.error || "lock write failed"); } catch {}
+  }).catch(() => {});
+}
+
 export default function Predictor() {
   const [sport, setSport] = useState("nba");
   const [games, setGames] = useState([]);
   const [liveAdj, setLiveAdj] = useState({});
   const [history, setHistory] = useState([]);
   const [trackerAvailable, setTrackerAvailable] = useState(null);
+  const [ledgerError, setLedgerError] = useState(null);
+  const [serverLockTick, setServerLockTick] = useState(0);
   const [filter, setFilter] = useState("upcoming");
   const [expandedId, setExpandedId] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -357,6 +377,7 @@ export default function Predictor() {
       if (!resp.ok) { setTrackerAvailable(false); return; }
       const data = await resp.json();
       setTrackerAvailable(data.trackerAvailable !== false);
+      setLedgerError(data.predictionsError || data.locksError || data.error || null);
       const mapped = (data.predictions || []).map((p) => ({
         gameId: p.game_id, away: p.away_team, home: p.home_team,
         predictedTotal: +p.predicted_total, actualTotal: +p.actual_total,
@@ -388,6 +409,7 @@ export default function Predictor() {
           }
         }
       } catch { /* sync is best-effort */ }
+      setServerLockTick((t) => t + 1); // re-render cards/tracker with synced locks
     } catch { setTrackerAvailable(false); }
   }, []);
 
@@ -468,7 +490,7 @@ export default function Predictor() {
           const lockSpreadCall = (u.consensus.modelSpread != null && lockMkt != null && Math.abs(u.consensus.modelSpread - lockMkt) < 2) ? null : u.consensus.spreadCall;
           const lockCons = lockSpreadCall === u.consensus.spreadCall ? u.consensus : { ...u.consensus, spreadCall: lockSpreadCall };
           const lockPcts = perBetPcts(lockCons, sport, lockTotalLine, u.oddsSpread || null, g.homeAbbr, g.awayAbbr);
-          lockPrediction(sport, lockKey, {
+          const lockObj = {
             totalCall: u.consensus.totalCall, strength: u.consensus.strength,
             spreadCall: lockSpreadCall, moneylinePick: u.consensus.moneylinePick || null,
             predAway: u.consensus.awayPts || 0, predHome: u.consensus.homePts || 0,
@@ -477,7 +499,10 @@ export default function Predictor() {
             totalPct: lockPcts.totalPct, spreadPct: lockPcts.spreadPct, mlPct: lockPcts.mlPct,
             gameInfo: { away: g.awayAbbr, home: g.homeAbbr },
             gameStartTime: g.startTime || null,
-          });
+            lockedAt: new Date().toISOString(),
+          };
+          lockPrediction(sport, lockKey, lockObj);
+          postLockToServer(sport, lockKey, g, lockObj, setLedgerError);
         }
         // Stale-lock update (Nov 4, 2026, Celtics case): a lock created
         // a day early must NOT grade against that day-old line once the
@@ -514,7 +539,7 @@ export default function Predictor() {
               if (u.consensus.modelSpread != null && newMkt != null) newSpreadCall = Math.abs(u.consensus.modelSpread - newMkt) >= 2 ? (u.consensus.modelSpread > newMkt ? g.homeAbbr : g.awayAbbr) : null;
               const newCons = { ...u.consensus, totalCall: newTotalCall, spreadCall: newSpreadCall };
               const curPcts = perBetPcts(newCons, sport, curTotalLine, curSpread, g.homeAbbr, g.awayAbbr);
-              replaceLockedPrediction(sport, lockKey, {
+              const lockObj = {
                 totalCall: newTotalCall, strength: u.consensus.strength,
                 spreadCall: newSpreadCall, moneylinePick: u.consensus.moneylinePick || null,
                 predAway: u.consensus.awayPts || 0, predHome: u.consensus.homePts || 0,
@@ -523,7 +548,10 @@ export default function Predictor() {
                 totalPct: curPcts.totalPct, spreadPct: curPcts.spreadPct, mlPct: curPcts.mlPct,
                 gameInfo: { away: g.awayAbbr, home: g.homeAbbr },
                 gameStartTime: g.startTime || null,
-              });
+                lockedAt: new Date().toISOString(),
+              };
+              replaceLockedPrediction(sport, lockKey, lockObj);
+              postLockToServer(sport, lockKey, g, lockObj, setLedgerError);
             }
           }
         } catch { /* stale-lock update is best-effort */ }
@@ -596,7 +624,7 @@ export default function Predictor() {
             // A failed ledger write used to be invisible (the response
             // was never read). Surface it in the log line so a broken
             // server record is visible on the page, not silent (Nov 12).
-            fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "prediction", ...rec, totalCorrect: tGrade === true ? true : tGrade === false ? false : null, spreadCorrect: sGrade === true ? true : sGrade === false ? false : null, moneylineCorrect: mlGrade === true ? true : mlGrade === false ? false : null, gameId: lockKey }) }).then(async (r) => { try { const d = await r.json(); if (d && d.ok === false && d.error) setLog((prev) => prev + " | ledger error: " + d.error); } catch {} }).catch(() => {});
+            fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ type: "prediction", ...rec, totalCorrect: tGrade === true ? true : tGrade === false ? false : null, spreadCorrect: sGrade === true ? true : sGrade === false ? false : null, moneylineCorrect: mlGrade === true ? true : mlGrade === false ? false : null, gameId: lockKey, modelSpread: lockedPred.modelSpread ?? null, lockedAt: lockedPred.lockedAt || null, features: lockedPred.consensus?.features || null }) }).then(async (r) => { try { const d = await r.json(); if (d && d.ok === false && d.error) setLedgerError(d.error); } catch {} }).catch(() => {});
           }
         }
         return ng;
@@ -643,6 +671,49 @@ export default function Predictor() {
     }, 800);
     return () => clearTimeout(t);
   }, [games, sport]);
+
+  // Grade-persist for tracker-window finals (Dec 15, 2026 overhaul):
+  // finals that aged out of the render list used to grade in the
+  // tracker display but never reach the server. Now every final with
+  // a lock is upserted to the ledger on load (server upsert makes
+  // repeats harmless), including locks synced from the server —
+  // serverLockTick in the deps re-runs this after a sync lands.
+  const postedGrades = useRef(new Set());
+  useEffect(() => {
+    for (const game of trackerGames) {
+      if (game.status !== "final" || !game.liveScore) continue;
+      const key = String(game.espnId || game.id);
+      const dedupe = sport + ":" + key;
+      if (postedGrades.current.has(dedupe)) continue;
+      const fg = finalGradeForGame(game, {}, sport);
+      if (!fg.lockedRecord || !fg.finalGrades || !fg.effCons) continue;
+      postedGrades.current.add(dedupe);
+      const at = fg.finalGrades.actualTotal;
+      const predTotal = fg.effCons.modelTotal || 0;
+      fetch("/api/settings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          type: "prediction", gameId: key, sport,
+          away: game.awayAbbr, home: game.homeAbbr,
+          predictedTotal: predTotal, actualTotal: at,
+          totalCall: fg.effCons.totalCall, line: fg.lockedRecord.line,
+          totalCorrect: fg.finalGrades.total === true ? true : fg.finalGrades.total === false ? false : null,
+          spreadCorrect: fg.finalGrades.spread === true ? true : fg.finalGrades.spread === false ? false : null,
+          moneylineCorrect: fg.finalGrades.ml === true ? true : fg.finalGrades.ml === false ? false : null,
+          spreadCall: fg.effCons.spreadCall || null,
+          moneylinePick: fg.effCons.moneylinePick || null,
+          spreadOdds: fg.effSpreadOdds, modelSpread: fg.lockedRecord.modelSpread ?? null,
+          totalPct: fg.totalPct, spreadPct: fg.spreadPct, mlPct: fg.mlPickPct,
+          lockedAt: fg.lockedRecord.lockedAt || null,
+          features: fg.effCons.features || null,
+          totalError: at - predTotal,
+          date: game.startTime ? ptDateFromIso(game.startTime) : ptDateStr(0),
+        }),
+      }).then(async (r) => {
+        try { const d = await r.json(); if (d && d.ok === false) setLedgerError(d.error || "grade write failed"); } catch {}
+      }).catch(() => {});
+    }
+  }, [trackerGames, sport, serverLockTick]);
 
   const loadProps = async (game) => {
     const key = game.id;
@@ -797,6 +868,11 @@ export default function Predictor() {
       {sources && (
         <div style={{ margin: "0 12px 10px", padding: "8px 12px", borderRadius: 10, background: "#15151f", border: "1px solid #2a2a3a", fontSize: 11 }}>
           <b>Source health ({sport.toUpperCase()}):</b> {Object.entries(sources).map(([k, v]) => `${k}: ${String(v).startsWith("OK") || String(v).startsWith("Open") ? "✅" : "❌"} ${v}`).join(" | ")}
+        </div>
+      )}
+      {ledgerError && (
+        <div style={{ margin: "0 12px 10px", padding: "8px 12px", borderRadius: 10, background: "#2a1215", border: "1px solid #7f1d1d", color: "#fca5a5", fontSize: 11, fontWeight: 700 }}>
+          ⚠️ Server ledger error: {ledgerError} — picks on this device still lock locally, but the shared record is NOT saving. Check /api/settings?health=1.
         </div>
       )}
       <div style={{ display: "flex", gap: 6, justifyContent: "center", marginBottom: 12, flexWrap: "wrap" }}>

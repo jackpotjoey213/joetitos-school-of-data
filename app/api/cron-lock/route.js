@@ -3,46 +3,28 @@ import { createClient } from "@supabase/supabase-js";
 import { marketMarginHome, gradeTotal, gradeSpread, gradeML } from "../../../lib/grading.js";
 import { perBetPcts } from "../../../lib/pcts.js";
 
-// Server-side auto-locking + grading (Nov 12, 2026).
-//
-// WHY: locks live only in each browser's localStorage, so a pick exists
-// only in the browser that was open and refreshed before tipoff. Joey
-// doesn't open the site every day, so his phone's record stays empty.
-// This route locks picks and grades finals on the SERVER every day, so
-// the record is identical in every browser. The frontend syncs server
-// locks into its local store on load (see Predictor.jsx loadHistory).
-//
-// WHAT IT DOES, per sport (nba, nfl, ncaab):
-//  1. Fetches ESPN scores (free) — finals to grade, scheduled games to lock.
-//  2. Grades finals from stored server locks (no odds needed) and upserts
-//     the graded record into `predictions` (same row shape as the
-//     frontend POST, so the tracker reads it unchanged).
-//  3. Calls that sport's refresh route with EMPTY lockedPredictions, so
-//     every scheduled game gets a FRESH prediction built with the same
-//     consensus / shrinkage / edge rules as a manual Refresh — no
-//     duplicated model code. Valid fresh picks are inserted as locks, or
-//     replace an existing lock when the market moved (stale-lock rule:
-//     while scheduled, the lock tracks the market; once live/final it
-//     freezes and is never touched). A fresh no-pick (no odds) never
-//     deletes an existing lock.
-//  4. Quota guard: the Odds API free plan is 500 credits/month and each
-//     refresh costs ~3 credits per sport call. After each sport, the
-//     remaining credits are parsed from the refresh response; below 20,
-//     later sports skip the refresh call (grading still runs — it needs
-//     no odds) so the cron never burns the last credits.
-//
-// CALL IT: POST /api/cron-lock?sport=nba (or omit ?sport for all three).
-// Auth: Authorization: Bearer <CRON_SECRET> — CRON_SECRET is a Vercel
-// env var. Without it the route answers 401. The scheduled job (a
-// runtime cron) calls it twice a day: 7:00 AM PT (grade yesterday,
-// lock today) and 11:00 PM PT (grade today). Grading is idempotent
-// (upsert by game_id), so overlapping runs are safe.
-//
-// SETUP IT NEEDS (Joey): the `locks` table in Supabase (SQL supplied
-// separately), SUPABASE_SERVICE_ROLE_KEY in Vercel env vars (server-only,
-// bypasses RLS so writes can't fail silently the way anon writes did),
-// and CRON_SECRET in Vercel env vars. Until the table exists, the route
-// returns per-sport errors in its summary instead of crashing.
+// Server-side auto-locking + grading (Dec 15, 2026 overhaul draft).
+// Changes vs Nov 12 version:
+//  1. GET handler added. Vercel Cron invokes with GET (and sends
+//     Authorization: Bearer <CRON_SECRET> automatically when the
+//     CRON_SECRET env var exists) — the old POST-only route would
+//     have answered a Vercel cron run with 405. NOTE: Vercel crons
+//     run on the PRODUCTION deployment only, never on preview
+//     branches; while testing on revamp-nba-nfl-v2, an external
+//     scheduler must call the preview URL (see README draft).
+//  2. Grading reads 7 days of scores, not 1: a missed day (or a
+//     weekend with no run) no longer orphans finals forever. The
+//     refresh/lock half still only considers yesterday..tomorrow.
+//  3. All writes are upserts on (user_id, game_id, sport): no
+//     select-then-insert race, no duplicate graded rows.
+//  4. Refresh-route failures are surfaced in the summary. The old
+//     code parsed a failed/HTML response as {} and silently locked
+//     nothing — indistinguishable from "no games today".
+//  5. Every run appends its summary to ledger_runs (if the table
+//     exists), so scheduler health is a table query, not a guess.
+//  6. Graded rows carry the full record (spread line, percentages,
+//     features) matching the settings-route shape.
+export const maxDuration = 60;
 
 function getClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
@@ -50,7 +32,6 @@ function getClient() {
   if (!url || !key) return null;
   try { return createClient(url, key); } catch { return null; }
 }
-
 function ptDateStr(offsetDays = 0) {
   const d = new Date(); d.setDate(d.getDate() + offsetDays);
   return d.toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" });
@@ -59,40 +40,38 @@ function ptDateFromIso(iso) {
   try { return new Date(iso).toLocaleDateString("en-CA", { timeZone: "America/Los_Angeles" }); } catch { return ptDateStr(0); }
 }
 
-export async function POST(req) {
+async function run(req) {
   const secret = process.env.CRON_SECRET || "";
   const auth = req.headers.get("authorization") || "";
   if (!secret || auth !== `Bearer ${secret}`) {
-    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+    return NextResponse.json({ ok: false, error: secret ? "unauthorized" : "CRON_SECRET env var is not set" }, { status: 401 });
   }
   const supabase = getClient();
-  if (!supabase) return NextResponse.json({ ok: false, error: "supabase not configured" }, { status: 500 });
+  if (!supabase) return NextResponse.json({ ok: false, error: "Supabase env vars missing (NEXT_PUBLIC_SUPABASE_URL and a key are required)" }, { status: 500 });
 
   const url = new URL(req.url);
   const onlySport = url.searchParams.get("sport");
   const sports = onlySport ? [onlySport] : ["nba", "nfl", "ncaab"];
   const proto = req.headers.get("x-forwarded-proto") || "https";
   const base = `${proto}://${req.headers.get("host")}`;
-
-  const summary = { ok: true, locked: 0, updated: 0, graded: 0, skippedNoPick: 0, skippedQuota: 0, errors: [], quotaLeft: null };
+  const summary = { ok: true, ranAt: new Date().toISOString(), locked: 0, updated: 0, graded: 0, skippedNoPick: 0, skippedQuota: 0, errors: [], quotaLeft: null };
   let quotaLow = false;
 
   for (const sport of sports) {
     try {
-      // 1. Scores (free) — finals to grade, scheduled games to lock.
-      const scoresResp = await fetch(`${base}/api/${sport}-scores?days=1`, { cache: "no-store" });
-      const scores = await scoresResp.json().catch(() => ({}));
-      const games = scores.games || [];
+      const scoresResp = await fetch(`${base}/api/${sport}-scores?days=7`, { cache: "no-store" });
+      if (!scoresResp.ok) { summary.errors.push(`${sport} scores: HTTP ${scoresResp.status}`); continue; }
+      const scores = await scoresResp.json().catch(() => null);
+      if (!scores?.games) { summary.errors.push(`${sport} scores: unreadable response`); continue; }
+      const games = scores.games;
       const byId = new Map(games.map((g) => [String(g.espnId || g.id), g]));
 
-      // 2. Existing server locks for this sport.
       const { data: lockRows, error: lockErr } = await supabase.from("locks").select("*").eq("user_id", "default").eq("sport", sport);
-      if (lockErr) { summary.errors.push(`${sport} locks read: ${lockErr.message}`); continue; }
+      if (lockErr) { summary.errors.push(`${sport} locks read: ${lockErr.message} (run supabase-overhaul.sql if the table is missing)`); continue; }
       const serverLocks = {};
       for (const r of lockRows || []) serverLocks[String(r.game_id)] = r;
 
-      // 3. Grade finals from scores + stored locks (needs no odds, so it
-      //    runs even when the quota guard below skips the refresh).
+      // Grade every final in the 7-day window that has a server lock.
       for (const g of games) {
         if (g.status !== "final" || g.liveScore == null) continue;
         const key = String(g.espnId || g.id);
@@ -106,42 +85,48 @@ export async function POST(req) {
         const sGrade = gradeSpread(actualMarginHome, lock.spreadOdds || null, lock.spreadCall, g.homeAbbr, g.awayAbbr);
         const mlGrade = gradeML(actualWinner === "draw" ? null : actualWinner, lock.moneylinePick);
         const row = {
-          user_id: "default", game_id: key, away_team: g.awayAbbr, home_team: g.homeAbbr,
+          user_id: "default", game_id: key, sport, away_team: g.awayAbbr, home_team: g.homeAbbr,
           predicted_total: predTotal || 0, actual_total: at, total_call: lock.totalCall,
-          line: lock.line, total_correct: tGrade === true ? true : tGrade === false ? false : null,
+          line: lock.line,
+          total_correct: tGrade === true ? true : tGrade === false ? false : null,
           spread_correct: sGrade === true ? true : sGrade === false ? false : null,
           moneyline_correct: mlGrade === true ? true : mlGrade === false ? false : null,
           moneyline_pick: lock.moneylinePick || null, spread_call: lock.spreadCall || null,
+          spread_fav: lock.spreadOdds?.fav || null, spread_line: lock.spreadOdds?.line ?? null,
+          model_spread: lock.modelSpread ?? null,
+          total_pct: lock.totalPct ?? null, spread_pct: lock.spreadPct ?? null, ml_pct: lock.mlPct ?? null,
+          locked_at: lock.lockedAt || null,
+          features: lock.consensus?.features || null,
           total_error: at - (predTotal || at),
-          game_date: g.startTime ? ptDateFromIso(g.startTime) : ptDateStr(0), sport,
+          game_date: g.startTime ? ptDateFromIso(g.startTime) : ptDateStr(0),
         };
-        const { data: existing, error: selErr } = await supabase.from("predictions").select("id").eq("user_id", "default").eq("game_id", key).limit(1);
-        if (selErr) { summary.errors.push(`${sport} ${key} grade lookup: ${selErr.message}`); continue; }
-        let upErr = null;
-        if (existing?.length) upErr = (await supabase.from("predictions").update(row).eq("id", existing[0].id)).error;
-        else upErr = (await supabase.from("predictions").insert(row)).error;
+        const { error: upErr } = await supabase.from("predictions").upsert(row, { onConflict: "user_id,game_id,sport" });
         if (upErr) summary.errors.push(`${sport} ${key} grade: ${upErr.message}`);
         else summary.graded++;
       }
 
-      // 4. Fresh predictions for scheduled games (spends Odds credits).
+      // Lock scheduled games (yesterday..tomorrow window only).
       if (quotaLow) { summary.skippedQuota++; continue; }
+      const lockWindow = games.filter((g) => {
+        const d = g.startTime ? ptDateFromIso(g.startTime) : null;
+        return d && d >= ptDateStr(-1) && d <= ptDateStr(1);
+      });
       const refreshResp = await fetch(`${base}/api/${sport}-refresh`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ games, lockedPredictions: {} }),
+        body: JSON.stringify({ games: lockWindow, lockedPredictions: {} }),
       });
-      const refresh = await refreshResp.json().catch(() => ({}));
+      if (!refreshResp.ok) { summary.errors.push(`${sport} refresh: HTTP ${refreshResp.status}`); continue; }
+      const refresh = await refreshResp.json().catch(() => null);
+      if (!refresh?.updates) { summary.errors.push(`${sport} refresh: unreadable response (deployment protection or a crashed route?)`); continue; }
       const m = /\((\d+) left\)/.exec(refresh.sources?.oddsAPI || "");
       if (m) {
         summary.quotaLeft = parseInt(m[1], 10);
         if (summary.quotaLeft < 20) quotaLow = true;
       }
-      for (const u of refresh.updates || []) {
+      for (const u of refresh.updates) {
         const g = byId.get(String(u.espnId || u.id));
         if (!g || u.status !== "scheduled") continue;
         if (!u.consensus || u.consensus.noPick || !((u.currentTotal || g.total) > 0)) { summary.skippedNoPick++; continue; }
-        // Build the lock record — same shape, same >=2pt spread gate,
-        // same percentages as the frontend lock creation (Predictor.jsx).
         const lockTotalLine = u.currentTotal || g.total;
         const lockMkt = u.oddsSpread ? marketMarginHome(u.oddsSpread, g.homeAbbr) : null;
         const lockSpreadCall = (u.consensus.modelSpread != null && lockMkt != null && Math.abs(u.consensus.modelSpread - lockMkt) < 2) ? null : u.consensus.spreadCall;
@@ -162,28 +147,29 @@ export async function POST(req) {
         const moved = !prev || prev.lock?.line !== lock.line
           || JSON.stringify(prev.lock?.spreadOdds || null) !== JSON.stringify(lock.spreadOdds || null)
           || JSON.stringify(prev.lock?.mlOdds || null) !== JSON.stringify(lock.mlOdds || null);
+        if (prev && !moved) continue;
         const gameDate = g.startTime ? ptDateFromIso(g.startTime) : ptDateStr(0);
-        if (!prev) {
-          const { error } = await supabase.from("locks").insert({
-            user_id: "default", game_id: key, sport, game_date: gameDate, start_time: g.startTime || null,
-            away_abbr: g.awayAbbr, home_abbr: g.homeAbbr, line: lock.line,
-            spread_call: lock.spreadCall, total_call: lock.totalCall,
-            moneyline_pick: lock.moneylinePick, lock, locked_at: lock.lockedAt, updated_at: lock.lockedAt,
-          });
-          if (error) summary.errors.push(`${sport} ${key} lock: ${error.message}`);
-          else summary.locked++;
-        } else if (moved) {
-          const { error } = await supabase.from("locks").update({
-            line: lock.line, spread_call: lock.spreadCall, total_call: lock.totalCall,
-            moneyline_pick: lock.moneylinePick, lock, updated_at: lock.lockedAt,
-          }).eq("id", prev.id);
-          if (error) summary.errors.push(`${sport} ${key} lock update: ${error.message}`);
-          else summary.updated++;
-        }
+        const { error } = await supabase.from("locks").upsert({
+          user_id: "default", game_id: key, sport, game_date: gameDate, start_time: g.startTime || null,
+          away_abbr: g.awayAbbr, home_abbr: g.homeAbbr, line: lock.line,
+          spread_call: lock.spreadCall, total_call: lock.totalCall,
+          moneyline_pick: lock.moneylinePick, lock,
+          locked_at: prev?.locked_at || lock.lockedAt, updated_at: lock.lockedAt,
+        }, { onConflict: "user_id,game_id,sport" });
+        if (error) summary.errors.push(`${sport} ${key} lock: ${error.message}`);
+        else if (prev) summary.updated++;
+        else summary.locked++;
       }
     } catch (e) {
       summary.errors.push(`${sport}: ${e.message}`);
     }
   }
+
+  summary.ok = summary.errors.length === 0;
+  // Best-effort run log; a missing ledger_runs table must not fail the run.
+  try { await supabase.from("ledger_runs").insert({ summary }); } catch { /* ignore */ }
   return NextResponse.json(summary);
 }
+
+export async function GET(req) { return run(req); }
+export async function POST(req) { return run(req); }

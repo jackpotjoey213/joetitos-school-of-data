@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { buildCBBPredictionV2 } from "../../../lib/cbbModel.js";
 export const maxDuration = 60;
 
 // CBB: 350+ teams, no fixed abbreviation map — ESPN abbreviations are
@@ -280,206 +281,15 @@ function findTeam(teams, abbr, name) {
 }
 
 // ==========================================
-// CBB PREDICTION ENGINE (NBA pace model, adapted) (isolated from MLB)
+// CBB PREDICTION ENGINE — v2 (Dec 15, 2026 overhaul)
+// The v1 pace-ratio model ran systematically low (four straight
+// 20+ point undershoots, Dec 7-9). It is replaced by the additive
+// damped-ratings model in lib/cbbModel.js; see that file for the
+// mechanism and the backtest. Same return shape, so the handler
+// below is unchanged.
 // ==========================================
 function buildCBBPrediction(g, odds, awayTeam, homeTeam, b2bInfo, playoffs = false) {
-  // NO FAKE LINE (Nov 12, 2026): when there is no real total line
-  // (no odds and no game total), the line is null — never a
-  // placeholder like 220. A placeholder leaked into deep analysis as
-  // "Pace model: 145 < line 220 (-75.0 pts)", contradicting the card's
-  // own "no fake line is used" warning.
-  const line = odds?.total || g.total || null;
-  const spreadLine = odds?.spread || 0;
-
-  // --- CBB TEAM STATS (strictly basketball metrics) ---
-  // EARLY-SEASON SHRINKAGE (Nov 7, 2026): teams have played 1-2 games
-  // and raw PPG/OPPG are blowout extremes (ARK 106 PPG / 61 OPPG in 1
-  // game, UVA 93/66 in 2). The pace model multiplies by OPPG/PPG ratios,
-  // so those extremes collapse model totals (ARK @ UVA: 108 vs a 158.5
-  // market line; tracker avg total error 31.3 pts). Shrink each team's
-  // PPG/OPPG toward the league average (73) with a 4-game prior:
-  // shrunk = (gp*value + 4*73) / (gp+4). ARK @ UVA goes 108 -> ~144,
-  // GONZ @ NMSU 141 -> ~147 (vs 151.5 line). As teams play more games
-  // the shrinkage fades and raw stats take over.
-  const shrinkCBB = (v, gp) => (gp * v + 4 * NBA_AVG_PPG) / (gp + 4);
-  const awayGP = awayTeam?.gp || 0, homeGP = homeTeam?.gp || 0;
-  const awayPPG = awayTeam?.ppg ? shrinkCBB(awayTeam.ppg, awayGP) : NBA_AVG_PPG;
-  const homePPG = homeTeam?.ppg ? shrinkCBB(homeTeam.ppg, homeGP) : NBA_AVG_PPG;
-  const awayOPPG = awayTeam?.oppg ? shrinkCBB(awayTeam.oppg, awayGP) : NBA_AVG_PPG;
-  const homeOPPG = homeTeam?.oppg ? shrinkCBB(homeTeam.oppg, homeGP) : NBA_AVG_PPG;
-  const hasTeamData = !!(awayTeam?.ppg && homeTeam?.ppg);
-
-  // --- POSSESSION-BASED PROJECTION ---
-  // Pace = estimated possessions per game (PPG / league PPP)
-  // League PPP ≈ 1.04 (73 pts / 70 possessions)
-  const leaguePPP = NBA_AVG_PPG / NBA_AVG_PACE; // ~1.04 for CBB
-  const awayPace = awayPPG / leaguePPP; // ~100 possessions
-  const homePace = homePPG / leaguePPP;
-  let projPace = (awayPace + homePace) / 2;
-
-  // Playoff pace dampener (-3 possessions)
-  if (playoffs) projPace -= 3;
-  // Clamp pace: 96-102 for playoffs (empirical range), 88-108 regular season
-  projPace = playoffs
-    ? Math.max(62, Math.min(76, projPace))
-    : Math.max(60, Math.min(80, projPace));
-
-  // Points Per Possession for each team
-  const awayOffPPP = awayPPG / awayPace; // offensive efficiency
-  const homeOffPPP = homePPG / homePace;
-  const awayDefPPP = awayOPPG / awayPace; // defensive efficiency (lower = better)
-  const homeDefPPP = homeOPPG / homePace;
-
-  // Projected score: pace * (team offense adjusted by opponent defense)
-  // Away team scores against home defense
-  let awayProj = projPace * awayOffPPP * (homeDefPPP / leaguePPP);
-  // Home team scores against away defense
-  let homeProj = projPace * homeOffPPP * (awayDefPPP / leaguePPP);
-
-  // --- B2B & REST PENALTIES ---
-  const awayB2B = b2bInfo[norm(g.awayAbbr)] || {};
-  const homeB2B = b2bInfo[norm(g.homeAbbr)] || {};
-  let awayRestPenalty = 0, homeRestPenalty = 0;
-  const reasons = [], dataSources = [];
-
-  if (awayB2B.is3in4) { awayRestPenalty = 4.0; reasons.push(`${g.awayAbbr} 3rd game in 4 nights (-4.0 pts)`); }
-  else if (awayB2B.isB2B) { awayRestPenalty = 2.5; reasons.push(`${g.awayAbbr} on back-to-back (-2.5 pts)`); }
-  if (homeB2B.is3in4) { homeRestPenalty = 4.0; reasons.push(`${g.homeAbbr} 3rd game in 4 nights (-4.0 pts)`); }
-  else if (homeB2B.isB2B) { homeRestPenalty = 2.5; reasons.push(`${g.homeAbbr} on back-to-back (-2.5 pts)`); }
-
-  awayProj -= awayRestPenalty;
-  homeProj -= homeRestPenalty;
-
-  // Home court advantage (+3 points)
-  homeProj += 3;
-
-  // Playoff intensity penalty (-4 pts per team)
-  if (playoffs) {
-    awayProj -= 4;
-    homeProj -= 4;
-    reasons.push(`Playoff intensity: -4 pts each team (slower pace, tighter defense)`);
-  }
-
-  // Round to sensible basketball scores
-  // Project total first, then split — guarantees scores sum to displayed total
-  const rawTotal = awayProj + homeProj;
-  const roundedNBATotal = Math.round(rawTotal);
-  // Away team is the visiting team, home gets home court boost
-  // Split based on which team is performing better (higher proj)
-  const homeShareNBA = homeProj / (awayProj + homeProj);
-  const projHome = Math.ceil(roundedNBATotal * homeShareNBA);
-  const projAway = roundedNBATotal - projHome;
-  const modelTotal = projAway + projHome; // = roundedNBATotal
-  const modelSpread = projHome - projAway;
-
-  // --- WIN PROBABILITY ---
-  const mlAwayWP = mlToProb(odds?.awayML);
-  const mlHomeWP = mlToProb(odds?.homeML);
-  // Blend model spread with ML implied (60% Vegas / 40% model)
-  const spreadWP = 0.5 + Math.max(-0.45, Math.min(0.45, modelSpread * 0.03));
-  const homeWP = hasTeamData ? (mlHomeWP * 0.6 + spreadWP * 0.4) : mlHomeWP;
-  const awayWP = 1 - homeWP;
-
-  // --- VOTING (NBA-specific signals only) ---
-  let overW = 0, underW = 0;
-
-  if (odds?.total && odds.books >= 2) dataSources.push(`Odds API: ${odds.books} books, line ${odds.total} (${odds.range.min}-${odds.range.max})`);
-
-  // STRICT O/U RULE: Model total directly determines the call
-  // No secondary signals can override the math
-  // No line = no edge, no vote, no call (Nov 12, 2026): the old
-  // code compared the model total to a 220 placeholder and pushed a
-  // "Pace model: X < line 220" reason for games with no odds at all.
-  const edge = line != null ? modelTotal - line : null;
-  const pw = hasTeamData ? 3.0 : 1.5;
-  if (line != null && edge != null && Math.abs(edge) >= 2) {
-    if (edge > 0) { overW += pw; reasons.push(`Pace model: ${modelTotal} > line ${line} (+${edge.toFixed(1)} pts)`); }
-    else { underW += pw; reasons.push(`Pace model: ${modelTotal} < line ${line} (${edge.toFixed(1)} pts)`); }
-    dataSources.push(`Pace Model: ${projPace.toFixed(0)} poss × PPP → ${modelTotal} total`);
-  } else if (line == null) {
-    reasons.push(`Pace model: ${modelTotal} total — no line yet, no total pick`);
-  }
-
-  // Defensive matchup (1.5x)
-  if (hasTeamData) {
-    const avgDef = (awayOPPG + homeOPPG) / 2;
-    if (avgDef > NBA_AVG_PPG + 3) { overW += 1.5; reasons.push(`Weak defenses: avg ${avgDef.toFixed(1)} OPPG allowed`); }
-    else if (avgDef < NBA_AVG_PPG - 3) { underW += 1.5; reasons.push(`Strong defenses: avg ${avgDef.toFixed(1)} OPPG allowed`); }
-    dataSources.push(`Defense: ${g.awayAbbr} ${awayOPPG.toFixed(1)} OPPG / ${g.homeAbbr} ${homeOPPG.toFixed(1)} OPPG`);
-  }
-
-  // B2B impact on total
-  if (awayRestPenalty > 0 || homeRestPenalty > 0) {
-    underW += 1.0;
-    dataSources.push(`Rest: ${awayRestPenalty > 0 ? g.awayAbbr + " B2B" : ""}${homeRestPenalty > 0 ? " " + g.homeAbbr + " B2B" : ""}`);
-  }
-
-  // Team stats display
-  if (awayTeam) reasons.push(`${g.awayAbbr}: ${awayTeam.ppg} PPG, ${awayTeam.oppg} OPPG (${awayTeam.w}-${awayTeam.l})`);
-  if (homeTeam) reasons.push(`${g.homeAbbr}: ${homeTeam.ppg} PPG, ${homeTeam.oppg} OPPG (${homeTeam.w}-${homeTeam.l})`);
-  reasons.push(`Win prob: ${g.awayAbbr} ${(awayWP*100).toFixed(0)}% / ${g.homeAbbr} ${(homeWP*100).toFixed(0)}%`);
-
-  // STRICT O/U CALL — derived ONLY from model total vs line
-  // No line = no call (Nov 12, 2026); the no-odds override below
-  // also nulls the call, but the source must not invent one either.
-  const call = line == null ? null : (modelTotal > line ? "OVER" : modelTotal < line ? "UNDER" : "TOSS-UP");
-  const totalW = overW + underW;
-  const agree = totalW > 0 ? Math.max(overW, underW) / totalW : 0.5;
-  const absEdge = edge != null ? Math.abs(edge) : 0;
-
-  // Confidence
-  let conf = 30;
-  if (hasTeamData) conf += 15;
-  if (absEdge >= 2 && absEdge <= 6) conf += 14;
-  else if (absEdge > 6 && absEdge <= 12) conf += 18;
-  else if (absEdge > 12) conf += 5;
-  conf += Math.round(agree * 10);
-  if (awayRestPenalty > 0 || homeRestPenalty > 0) conf += 5;
-  if (playoffs) conf += 3;
-  const strength = Math.min(88, Math.max(25, conf));
-
-  // Spread pick (FIXED Oct 31, 2026): the old code compared modelSpread
-  // to -spreadLine for every game, ignoring which team is favored. That
-  // gave the WRONG pick for home favorites — e.g. MIN @ SA, Oct 31:
-  // model margin SA +4 vs market SA -12.3 should pick MIN +12.3 (76%),
-  // but the old code picked SA at 24%. The market home margin is
-  // +spread when the home team is favored, -spread when the away team
-  // is favored (odds.fav is the favored abbreviation; odds.spread is
-  // the absolute magnitude). NFL already did this correctly.
-  let spreadCall = null, spreadReason = "";
-  const marketMarginHome = odds?.fav ? (odds.fav === g.homeAbbr ? spreadLine : -spreadLine) : null;
-  const modelVsSpread = marketMarginHome == null ? 0 : modelSpread - marketMarginHome;
-  if (marketMarginHome != null && Math.abs(modelVsSpread) >= 2) {
-    spreadCall = modelSpread > marketMarginHome ? g.homeAbbr : g.awayAbbr;
-    spreadReason = `Model spread ${modelSpread > 0 ? "+" : ""}${modelSpread} vs market home margin ${marketMarginHome > 0 ? "+" : ""}${marketMarginHome} (${odds.fav} -${spreadLine})`;
-  }
-
-  // ML pick
-  let mlPick = null, mlReason = "";
-  if (homeWP > 0.58) { mlPick = g.homeAbbr; mlReason = `${g.homeAbbr} ${(homeWP*100).toFixed(0)}% + home court`; }
-  else if (awayWP > 0.55) { mlPick = g.awayAbbr; mlReason = `${g.awayAbbr} ${(awayWP*100).toFixed(0)}% on road`; }
-
-  return {
-    consensus: {
-      totalCall: call, strength, spreadCall, spreadReason,
-      moneylinePick: mlPick, moneylineReason: mlReason,
-      votes: { over: overW.toFixed(1), under: underW.toFixed(1) },
-      reasons, dataSources, modelTotal, modelSpread,
-      awayPts: projAway, homePts: projHome,
-      edgeSize: absEdge.toFixed(1),
-      parkFactor: null,
-      awayWinProb: (awayWP*100).toFixed(0), homeWinProb: (homeWP*100).toFixed(0),
-      awayPitcher: null, homePitcher: null,
-      awayPyth: null, homePyth: null,
-      projPace: projPace.toFixed(0),
-      awayB2B: awayB2B, homeB2B: homeB2B, noPick: !hasTeamData, noPickReason: !hasTeamData ? 'Stats unavailable' : null,
-      isPlayoffs: playoffs,
-      // Null out all MLB-specific fields
-      tournamentRound: null, tournamentDiscount: null, liveProjectedTotal: null,
-      awayKenPom: null, homeKenPom: null, recentFormTotal: 0, valueTier: null, probEdge: null
-    },
-    modelTotal, currentTotal: line
-  };
+  return buildCBBPredictionV2(g, odds, awayTeam, homeTeam, b2bInfo, playoffs);
 }
 
 // ==========================================
