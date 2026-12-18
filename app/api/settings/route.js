@@ -131,7 +131,7 @@ export async function POST(req) {
         // code wrote, and say so. The grade still lands; the SQL
         // upgrade is what unlocks the full record.
         const legacy = { ...full };
-        for (const k of ["spread_fav", "spread_line", "model_spread", "total_pct", "spread_pct", "ml_pct", "locked_at", "features"]) delete legacy[k];
+        for (const k of ["spread_fav", "spread_line", "model_spread", "total_pct", "spread_pct", "ml_pct", "locked_at", "features", "moneyline_correct"]) delete legacy[k];
         const retry = await supabase.from("predictions").upsert(legacy, { onConflict: "user_id,game_id,sport" });
         if (!retry.error) return NextResponse.json({ ok: true, trackerAvailable: true, warning: "Legacy schema — run supabase-overhaul.sql for the full record" });
         error = retry.error;

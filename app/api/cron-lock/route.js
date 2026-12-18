@@ -100,7 +100,17 @@ async function run(req) {
           total_error: at - (predTotal || at),
           game_date: g.startTime ? ptDateFromIso(g.startTime) : ptDateStr(0),
         };
-        const { error: upErr } = await supabase.from("predictions").upsert(row, { onConflict: "user_id,game_id,sport" });
+        let { error: upErr } = await supabase.from("predictions").upsert(row, { onConflict: "user_id,game_id,sport" });
+        if (upErr && /column|schema cache/i.test(upErr.message || "")) {
+          // Pre-overhaul schema (e.g. moneyline_correct missing on a
+          // predictions table that predates the SQL): retry without
+          // the newer columns so the grade still lands, matching the
+          // settings-route fallback.
+          const legacy = { ...row };
+          for (const k of ["spread_fav", "spread_line", "model_spread", "total_pct", "spread_pct", "ml_pct", "locked_at", "features", "moneyline_correct"]) delete legacy[k];
+          const retry = await supabase.from("predictions").upsert(legacy, { onConflict: "user_id,game_id,sport" });
+          upErr = retry.error;
+        }
         if (upErr) summary.errors.push(`${sport} ${key} grade: ${upErr.message}`);
         else summary.graded++;
       }

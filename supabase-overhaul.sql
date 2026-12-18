@@ -46,6 +46,7 @@ create table if not exists public.predictions (
 
 -- Columns the overhaul code writes (safe if already present).
 alter table public.predictions add column if not exists sport text not null default 'nba';
+alter table public.predictions add column if not exists moneyline_correct boolean;
 alter table public.predictions add column if not exists moneyline_pick text;
 alter table public.predictions add column if not exists spread_call text;
 alter table public.predictions add column if not exists spread_fav text;
